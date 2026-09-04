@@ -218,13 +218,13 @@
 
   <!-- Controls -->
   <div class="controls">
-    <button class="btn" id="btnReset" title="重置">↺</button>
-    <button class="btn btn-start" id="btnStart">▶ 开始</button>
-    <button class="btn" id="btnSkip" title="跳过">⏭</button>
+    <button class="btn" id="btnReset" title="重置" aria-label="重置">↺</button>
+    <button class="btn btn-start" id="btnStart" aria-label="开始或暂停">▶ 开始</button>
+    <button class="btn" id="btnSkip" title="跳过" aria-label="跳过">⏭</button>
   </div>
 
   <!-- Settings Toggle -->
-  <button class="settings-toggle" id="btnSettings" title="设置">⚙</button>
+  <button class="settings-toggle" id="btnSettings" title="设置" aria-label="设置">⚙</button>
 
   <!-- Settings Panel -->
   <div class="settings-panel" id="settingsPanel">
@@ -287,25 +287,74 @@
   // ─── State ─────────────────────────────────────
   const CIRCUMFERENCE = 2 * Math.PI * 128; // ~804.247
 
+  // ─── Persistence ───────────────────────────────
+  function loadSettings() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('pomodoro-settings'));
+      if (saved && typeof saved === 'object') return saved;
+    } catch (e) {}
+    return null;
+  }
+  const savedSettings = loadSettings() || {};
+
+  function saveSettings() {
+    try {
+      localStorage.setItem('pomodoro-settings', JSON.stringify({
+        pomodoro:   durations.pomodoro / 60,
+        shortBreak: durations.shortBreak / 60,
+        longBreak:  durations.longBreak / 60,
+        longBreakInterval,
+      }));
+    } catch (e) {}
+  }
+
+  function saveSessions() {
+    try {
+      localStorage.setItem('pomodoro-sessions', String(completedSessions));
+    } catch (e) {}
+  }
+
   let durations = {
-    pomodoro:  25 * 60,
-    shortBreak: 5 * 60,
-    longBreak: 15 * 60,
+    pomodoro:   (savedSettings.pomodoro    ?? 25) * 60,
+    shortBreak: (savedSettings.shortBreak  ?? 5) * 60,
+    longBreak:  (savedSettings.longBreak   ?? 15) * 60,
   };
-  let longBreakInterval = 4;
+  let longBreakInterval = savedSettings.longBreakInterval ?? 4;
 
   let mode          = 'pomodoro';  // 'pomodoro' | 'shortBreak' | 'longBreak'
   let timeRemaining = durations.pomodoro;
   let totalTime     = durations.pomodoro;
   let timerId       = null;
+  let endTime       = null;        // 目标结束时间戳（基于时间戳计时，避免漂移）
   let isRunning     = false;
-  let completedSessions = 0;
+  let completedSessions = parseInt(localStorage.getItem('pomodoro-sessions') || '0', 10) || 0;
+  let sessionInCycle    = completedSessions % longBreakInterval; // 当前周期内已完成番茄数
 
   // Audio context for notification beep
   let audioCtx = null;
   function getAudioCtx() {
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     return audioCtx;
+  }
+
+  // 浏览器可能挂起 AudioContext，需在用户手势后恢复
+  function resumeAudio() {
+    try {
+      const ctx = getAudioCtx();
+      if (ctx.state === 'suspended') ctx.resume();
+    } catch (e) {}
+  }
+
+  // 系统通知（仅当标签页在后台时提醒，避免与页内提示重复）
+  function requestNotificationPermission() {
+    if ('Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission();
+    }
+  }
+  function notifyUser(message) {
+    if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
+      try { new Notification('番茄钟', { body: message }); } catch (e) {}
+    }
   }
 
   function playBeep(freq = 880, duration = 180, type = 'sine') {
@@ -369,29 +418,40 @@
 
   // ─── Timer Logic ───────────────────────────────
   function tick() {
-    if (timeRemaining <= 0) {
+    if (endTime == null) return;
+    const remaining = Math.max(0, Math.round((endTime - Date.now()) / 1000));
+    if (remaining <= 0) {
+      timeRemaining = 0;
+      updateDisplay();
       clearInterval(timerId);
       timerId = null;
       timerComplete();
       return;
     }
-    timeRemaining--;
-    updateDisplay();
+    if (remaining !== timeRemaining) {
+      timeRemaining = remaining;
+      updateDisplay();
+    }
   }
 
   function timerComplete() {
     isRunning = false;
+    endTime = null;
     updateBtnUI();
     playNotification();
     updateDisplay();
 
     if (mode === 'pomodoro') {
       completedSessions++;
+      sessionInCycle++;
       sessionCount.textContent = completedSessions;
+      saveSessions();
       showToast('🍅 番茄完成！休息一下吧~');
+      notifyUser('🍅 番茄完成！休息一下吧~');
 
       // Determine next break type
-      if (completedSessions % longBreakInterval === 0) {
+      if (sessionInCycle >= longBreakInterval) {
+        sessionInCycle = 0;
         switchMode('longBreak');
       } else {
         switchMode('shortBreak');
@@ -402,6 +462,7 @@
       // Break finished
       const breakName = mode === 'shortBreak' ? '短休息' : '长休息';
       showToast(`${breakName}结束，继续专注吧！`);
+      notifyUser(`${breakName}结束，继续专注吧！`);
       switchMode('pomodoro');
     }
   }
@@ -420,8 +481,9 @@
       resetCurrentTimer();
     }
     if (timerId) clearInterval(timerId);
+    endTime = Date.now() + timeRemaining * 1000;   // 记录目标结束时刻
     isRunning = true;
-    timerId = setInterval(tick, 1000);
+    timerId = setInterval(tick, 250);              // 频率调高，精度靠时间戳
     updateBtnUI();
     updateStateLabel();
     updateDisplay();
@@ -430,6 +492,7 @@
   function pauseTimer() {
     if (timerId) clearInterval(timerId);
     timerId = null;
+    endTime = null;
     isRunning = false;
     updateBtnUI();
     updateStateLabel();
@@ -439,6 +502,7 @@
   function resetCurrentTimer() {
     if (timerId) clearInterval(timerId);
     timerId = null;
+    endTime = null;
     isRunning = false;
     timeRemaining = durations[mode];
     totalTime = durations[mode];
@@ -451,6 +515,7 @@
     mode = newMode;
     timeRemaining = durations[mode];
     totalTime = durations[mode];
+    endTime = null;
 
     if (timerId) clearInterval(timerId);
     timerId = null;
@@ -493,6 +558,8 @@
 
   // ─── Event Handlers ────────────────────────────
   btnStart.addEventListener('click', () => {
+    resumeAudio();
+    requestNotificationPermission();
     if (isRunning) { pauseTimer(); }
     else           { startTimer(); }
   });
@@ -526,9 +593,10 @@
       const mins = parseInt(slider.value);
       durations[key] = mins * 60;
       valEl.textContent = formatTime(mins * 60);
+      saveSettings();
       if (mode === key) {
         // Pause and reset if currently in this mode
-        if (timerId) { clearInterval(timerId); timerId = null; isRunning = false; }
+        if (timerId) { clearInterval(timerId); timerId = null; endTime = null; isRunning = false; }
         timeRemaining = durations[key];
         totalTime = durations[key];
         updateBtnUI();
@@ -545,6 +613,7 @@
   rangeInterval.addEventListener('input', () => {
     longBreakInterval = parseInt(rangeInterval.value);
     valInterval.textContent = longBreakInterval;
+    saveSettings();
   });
 
   // Keyboard shortcuts
@@ -553,6 +622,8 @@
     switch (e.code) {
       case 'Space':
         e.preventDefault();
+        resumeAudio();
+        requestNotificationPermission();
         if (isRunning) pauseTimer(); else startTimer();
         break;
       case 'KeyR':
@@ -574,20 +645,23 @@
   });
 
   // ─── Init ──────────────────────────────────────
+  // 将已加载（或默认）设置同步到滑块 UI
+  rangePomodoro.value = durations.pomodoro / 60;
+  rangeShort.value    = durations.shortBreak / 60;
+  rangeLong.value     = durations.longBreak / 60;
+  rangeInterval.value = longBreakInterval;
+  valPomodoro.textContent   = formatTime(durations.pomodoro);
+  valShortBreak.textContent = formatTime(durations.shortBreak);
+  valLongBreak.textContent  = formatTime(durations.longBreak);
+  valInterval.textContent   = String(longBreakInterval);
+
+  sessionCount.textContent = completedSessions;
+
   updateDisplay();
   updateRingColor();
   updateTabUI();
   updateBtnUI();
-
-  // Settings key -> range element mapping for init
-  rangePomodoro.value = 25;
-  rangeShort.value = 5;
-  rangeLong.value = 15;
-  rangeInterval.value = 4;
-  valPomodoro.textContent = '25:00';
-  valShortBreak.textContent = '5:00';
-  valLongBreak.textContent = '15:00';
-  valInterval.textContent = '4';
+  updateStateLabel();
 </script>
 
 </body>
